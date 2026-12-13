@@ -278,6 +278,9 @@ describe.skipIf(process.platform !== 'win32')('augment overlay state and async f
     partial.lines.pop()
     worker.send?.(partial)
     expect(state.snapshot?.labels.map(({ id }) => id)).toEqual([1, null, 3, null])
+    expect(worker.capture).toHaveBeenLastCalledWith(false, [], true)
+    worker.send!({ ...partial, focused: false, lines: [] })
+    expect(state.snapshot?.labels.map(({ id }) => id)).toEqual([1, null, 3, null])
     await vi.advanceTimersByTimeAsync(600)
     expect(worker.capture).toHaveBeenLastCalledWith(true, [], false)
 
@@ -370,10 +373,63 @@ describe.skipIf(process.platform !== 'win32')('augment overlay state and async f
     incomplete.lines.splice(1, 1)
     worker.send!(incomplete)
     expect(state.snapshot?.labels.map((label) => label.id)).toEqual([1, null, 3])
-    await vi.advanceTimersByTimeAsync(600)
-    expect(worker.capture).toHaveBeenLastCalledWith(true, [], false)
-    worker.send!(frame())
+    expect(worker.capture).toHaveBeenLastCalledWith(false, [], true)
+    // The second pass can read just the missing title.
+    worker.send!({ ...incomplete, focused: false, lines: [frame().lines[1]] })
     expect(state.snapshot?.labels.map((label) => label.id)).toEqual([1, 2, 3])
+  })
+
+  it('corrects the column count when a second pass finds four cards on the first capture', () => {
+    const { state } = setup()
+    const complete = frame([1, 2, 3, 4])
+    worker.send!({ ...complete, lines: complete.lines.slice(1, 3) })
+    worker.send!({ ...complete, focused: false })
+    expect(state.snapshot?.labels.map(({ id }) => id)).toEqual([1, 2, 3, 4])
+  })
+
+  it('does not combine complementary titles from different captures', async () => {
+    const { state } = setup()
+    const first = frame()
+    worker.send!({ ...first, lines: [first.lines[0]] })
+    await vi.advanceTimersByTimeAsync(50)
+    worker.send!({ ...frame(), focused: false, lines: [first.lines[1]] })
+    expect(state.snapshot).toBeNull()
+  })
+
+  it('keeps the partial result when the alternate read moves or changes a known title', () => {
+    const { state } = setup()
+    const input = frame()
+    worker.send!({ ...input, lines: input.lines.slice(0, 2) })
+    worker.send!({ ...frame([2, 1, 3]), focused: false })
+    expect(state.snapshot?.labels.map(({ id }) => id)).toEqual([1, 2, null])
+  })
+
+  it('recovers from transient OCR failures and cancels a pending restart on disable', async () => {
+    const { state, settings } = setup()
+    worker.send!({ type: 'error', message: 'capture timed out' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(worker.start).toHaveBeenCalledTimes(2)
+    worker.send!({ type: 'ready' })
+    worker.send!(frame())
+    expect(state.error).toBeNull()
+    expect(state.snapshot?.labels).toHaveLength(3)
+    worker.send!({ type: 'error', message: 'worker exited' })
+    runInAction(() => {
+      settings.enabled = false
+    })
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(worker.start).toHaveBeenCalledTimes(2)
+    expect(state.snapshot).toBeNull()
+  })
+
+  it('bounds restart attempts when the OCR worker repeatedly fails before returning a frame', async () => {
+    setup()
+    for (const delay of [1000, 3000, 10000, 30000]) {
+      worker.send!({ type: 'ready' })
+      worker.send!({ type: 'error', message: 'worker exited' })
+      await vi.advanceTimersByTimeAsync(delay)
+    }
+    expect(worker.start).toHaveBeenCalledTimes(4)
   })
 
   it('counts a title-band and full-read failure pair as one miss', async () => {

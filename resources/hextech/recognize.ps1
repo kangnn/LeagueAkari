@@ -95,6 +95,14 @@ function Recognize-Frame {
     try {
         $cachedCapture = $script:lastCapture
         if ($ReuseCapture -and $cachedCapture -and $startedAt - $cachedCapture.capturedAt -lt 3000) {
+            if ($cachedCapture.handle -and [HextechWindow]::GetForegroundWindow() -ne $cachedCapture.handle) {
+                $cachedCapture.bitmap.Dispose()
+                $script:lastCapture = $null
+                $script:lastRecognition = $null
+                $script:bodyKey = $null
+                Write-Result @{ type = 'hidden'; capturedAt = $startedAt }
+                return
+            }
             $bitmap = $cachedCapture.bitmap.Clone()
             $window = $cachedCapture.window
             $startedAt = $cachedCapture.capturedAt
@@ -125,7 +133,7 @@ function Recognize-Frame {
                 $graphics.Dispose(); $graphics = $null
             } finally { if ($previousContext -ne [IntPtr]::Zero) { $null = [HextechWindow]::SetThreadDpiAwarenessContext($previousContext) } }
             if ($script:lastCapture) { $script:lastCapture.bitmap.Dispose() }
-            $script:lastCapture = @{ bitmap = $bitmap.Clone(); window = $window; capturedAt = $startedAt }
+            $script:lastCapture = @{ bitmap = $bitmap.Clone(); window = $window; handle = $handle; capturedAt = $startedAt }
         }
         $width = $window.width; $height = $window.height
         $captureLeft = [int]($width * 0.05); $captureTop = [int]($height * 0.12)
@@ -149,17 +157,20 @@ function Recognize-Frame {
             }
         }
         if (-not $hasCardRegions) { $script:bodyKey = $null }
-        $cropLeft = $captureLeft; $cropTop = $captureTop
-        if ($Focused) {
-            $cropTop = [int]($height * 0.33)
-            $region = New-Object System.Drawing.Rectangle(0, ($cropTop - $captureTop), $bitmap.Width, [int]($height * 0.19))
-            $cropped = $bitmap.Clone($region, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-            $bitmap.Dispose(); $bitmap = $cropped
-            $scale = [Math]::Min([Math]::Max(0.75, [Math]::Min(2.0, 308.0 / $bitmap.Height)), [Windows.Media.Ocr.OcrEngine]::MaxImageDimension / [double]$bitmap.Width)
+        $cropLeft = $captureLeft
+        # Read the same title band at a different size on retry. Include wrapped titles
+        # near both edges of the matcher range, without scaling the entire game scene.
+        $cropTop = if ($Focused) { [int]($height * 0.33) } else { [int]($height * 0.285) }
+        $cropHeight = if ($Focused) { [int]($height * 0.19) } else { [int]($height * 0.27) }
+        $region = New-Object System.Drawing.Rectangle(0, ($cropTop - $captureTop), $bitmap.Width, $cropHeight)
+        $cropped = $bitmap.Clone($region, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $bitmap.Dispose(); $bitmap = $cropped
+        $scale = if ($Focused) {
+            [Math]::Max(0.75, [Math]::Min(2.0, 308.0 / $bitmap.Height))
         } else {
-            $scale = 1.0
-            while ([Math]::Max($bitmap.Width, $bitmap.Height) * $scale -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension) { $scale /= 2 }
+            [Math]::Min(3.0, 2160.0 / $height)
         }
+        $scale = [Math]::Min($scale, [Windows.Media.Ocr.OcrEngine]::MaxImageDimension / [double]$bitmap.Width)
         if ($scale -ne 1) {
             $scaled = New-Object System.Drawing.Bitmap([int]($bitmap.Width * $scale), [int]($bitmap.Height * $scale), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
             $graphics = [System.Drawing.Graphics]::FromImage($scaled)

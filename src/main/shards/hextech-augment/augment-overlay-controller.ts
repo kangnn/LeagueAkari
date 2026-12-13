@@ -20,8 +20,29 @@ import type { HextechAugmentSettings, HextechAugmentState } from './state'
 const MAX_FRAME_AGE_MS = 3000
 const DISPLAY_TIMEOUT_MS = 4000
 const MAX_MISSED_FRAMES = 2
+const WORKER_RETRY_DELAYS_MS = [1000, 3000, 10000]
 const RATINGS_TTL_MS = 10 * 60 * 1000
 const TIER_NAMES = ['S', 'A', 'B', 'C', 'D', 'E', 'F']
+
+type RecognizedOffer = NonNullable<ReturnType<typeof recognizeAugmentOffer>>
+
+function improvesPartialRead(
+  primary: RecognizedOffer,
+  alternate: RecognizedOffer | null,
+  width: number
+) {
+  if (!alternate || alternate.cards.length <= primary.cards.length) return false
+  // Two titles alone can imply three slots. Compare physical positions so the
+  // second pass can correct the column count without moving a known title.
+  return primary.cards.every((card) =>
+    alternate.cards.some(
+      (candidate) =>
+        candidate.id === card.id &&
+        Math.abs(candidate.x + candidate.width / 2 - card.x - card.width / 2) < width * 0.06 &&
+        Math.abs(candidate.y - card.y) <= Math.max(candidate.height, card.height)
+    )
+  )
+}
 
 export class HextechAugmentOverlayController {
   private readonly _worker: RecognitionWorkerController
@@ -35,12 +56,14 @@ export class HextechAugmentOverlayController {
   private _details: ChampionDataDetails | null = null
   private _fetchedAt: number | null = null
   private _latest:
-    | (NonNullable<ReturnType<typeof recognizeAugmentOffer>> & {
+    | (RecognizedOffer & {
         frame: OcrFrame
         expiresAt: number
       })
     | null = null
   private _failed = false
+  private _workerFailures = 0
+  private _firstRead: OcrFrame | null = null
   private _retryRatingsAt = 0
   private _absentFrames = 0
   private _missedFrames = 0
@@ -131,9 +154,12 @@ export class HextechAugmentOverlayController {
     if (!this._championId || !this._settings.enabled) return
     if (this._captureTimer) clearTimeout(this._captureTimer)
     this._captureTimer = null
+    const firstRead = this._firstRead
+    this._firstRead = null
     if (message.type === 'ready') {
       runInAction(() => {
         this._state.status = 'scanning'
+        this._state.error = null
       })
       this._worker.capture(true)
       return
@@ -147,6 +173,14 @@ export class HextechAugmentOverlayController {
       })
       this._logger.warn('Augment recognition unavailable', { message: message.message })
       this._worker.stop()
+      const retryDelay = WORKER_RETRY_DELAYS_MS[this._workerFailures++]
+      if (retryDelay !== undefined) {
+        this._captureTimer = setTimeout(() => {
+          this._captureTimer = null
+          this._failed = false
+          this._worker.start()
+        }, retryDelay)
+      }
       return
     }
     if (message.type === 'hidden') {
@@ -168,24 +202,53 @@ export class HextechAugmentOverlayController {
       if (this._absentFrames >= 2) this._clear()
       return
     }
+    this._workerFailures = 0
     this._absentFrames = 0
     const previousWindow = this._latest?.frame.window
     const sameWindow =
       previousWindow?.id === message.window.id &&
       previousWindow.width === message.window.width &&
       previousWindow.height === message.window.height
-    const offer = recognizeAugmentOffer(
-      message,
-      Object.values(this._leagueClient.data.gameData.augments).map((augment) => ({
-        id: augment.id,
-        name: augment.nameTRA,
-        augmentNameId: augment.augmentNameId
-      })),
-      sameWindow ? this._latest?.layout : undefined
-    )
-    if (!offer && message.focused !== false) {
+    const names = Object.values(this._leagueClient.data.gameData.augments).map((augment) => ({
+      id: augment.id,
+      name: augment.nameTRA,
+      augmentNameId: augment.augmentNameId
+    }))
+    const layout = sameWindow ? this._latest?.layout : undefined
+    let offer = recognizeAugmentOffer(message, names, layout)
+    const retry = message.focused !== false && (!offer || offer.cards.length < offer.layout.count)
+    if (retry) {
+      this._firstRead = message
       this._worker.capture(false, [], true)
-      return
+      if (!offer) return
+    }
+
+    // Only combine two passes over the very same capture. A new frame can be a reroll.
+    if (
+      firstRead &&
+      message.focused === false &&
+      firstRead.capturedAt === message.capturedAt &&
+      firstRead.window.id === message.window.id &&
+      firstRead.window.width === message.window.width &&
+      firstRead.window.height === message.window.height
+    ) {
+      const primary = this._latest?.frame === firstRead ? this._latest : null
+      if (
+        firstRead.lines.length &&
+        message.lines.length &&
+        (!offer || offer.cards.length < offer.layout.count)
+      ) {
+        const combined = recognizeAugmentOffer(
+          { ...message, lines: [...firstRead.lines, ...message.lines] },
+          names,
+          layout
+        )
+        if (combined && combined.cards.length > (offer?.cards.length ?? 0)) offer = combined
+      }
+      if (primary && !improvesPartialRead(primary, offer, message.window.width)) {
+        this._scheduleCapture(600)
+        return
+      }
     }
     if (!offer) {
       this._missedFrames += 1
@@ -196,7 +259,7 @@ export class HextechAugmentOverlayController {
       })
       return
     }
-    this._scheduleCapture(message.reused ? 300 : 600)
+    if (!retry) this._scheduleCapture(message.reused ? 300 : 600)
     // Always replace the whole selection. A rerolled card cannot retain a previous card's score.
     this._missedFrames = 0
     const expiresAt = message.capturedAt + DISPLAY_TIMEOUT_MS
@@ -340,6 +403,8 @@ export class HextechAugmentOverlayController {
 
   private _stop() {
     this._generation += 1
+    this._firstRead = null
+    this._workerFailures = 0
     this._championId = 0
     if (this._captureTimer) clearTimeout(this._captureTimer)
     this._captureTimer = null
