@@ -99,11 +99,16 @@ export class HextechRoomSearchFlowController {
     })
     try {
       if (command === 'leave' || command === 'continue') {
-        const result = await this.search.leave()
+        const result = await this.search.leave({
+          forContinue: command === 'continue',
+          isCurrent: () => generation === this._commandGeneration
+        })
         if (command === 'leave' || !result.left || generation !== this._commandGeneration)
           return result
+        await this.search.start({ afterLeave: { lobbyId: result.lobbyId } })
+      } else {
+        await this.search.start()
       }
-      await this.search.start()
       return this.search.status()
     } finally {
       this._busy = false

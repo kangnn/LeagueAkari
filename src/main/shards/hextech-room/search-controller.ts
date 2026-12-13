@@ -19,6 +19,13 @@ import {
   summarizeLobby
 } from './eligibility'
 
+interface SearchStartOptions {
+  afterLeave?: { lobbyId?: string }
+}
+
+const LEAVE_CONFIRM_INTERVAL_MS = 250
+const LEAVE_CONFIRM_TIMEOUT_MS = 2_000
+
 interface SearchOptions {
   policy?: HextechRoomPolicy
   intervalMs?: number
@@ -76,6 +83,10 @@ function describeReason(reason?: string) {
 
 /** Localized explanations for client join rejections. */
 const SKIP_RULES: Readonly<Record<string, { reason: string; message: string }>> = Object.freeze({
+  ROOM_GONE: {
+    reason: 'not-joinable',
+    message: 'room-no-longer-listed'
+  },
   PARTY_INVITE_LIMIT: {
     reason: 'invite-limit',
     message: 'invite-limit'
@@ -136,6 +147,9 @@ export class SearchController {
   // Lobby ids rejected during the current sweep. Cleared once a sweep is exhausted so the next
   // sweep retries them against a freshly fetched list.
   private _rejectedThisSweep = new Set<string>()
+  // Explicitly skipped rooms stay skipped across sweeps and consecutive Continue commands.
+  private _manuallySkippedRooms = new Set<string>()
+  private _lastJoinAttemptAt = Number.NEGATIVE_INFINITY
   private _sweepDelayMs: number
   private _sweepCount = 0
   private _lastForcedRefreshAt = Number.NEGATIVE_INFINITY
@@ -212,7 +226,7 @@ export class SearchController {
       // 0 disables the floor - the tests drive time with 10ms intervals.
       watchIntervalFloorMs = 1_000,
       // Pacing inside one sweep, so a long list of plausible rooms cannot flood the client.
-      attemptGapMs = 500,
+      attemptGapMs = 200,
       // How long a burst of WebSocket lobby pushes is coalesced before the watch reacts.
       pushDebounceMs = 200,
       maxAttemptsPerSweep = 20,
@@ -363,13 +377,19 @@ export class SearchController {
     return this.status()
   }
 
-  async start() {
+  async start({ afterLeave }: SearchStartOptions = {}) {
     if (this._running) return
     this._running = true
     this._delayMs = this.intervalMs
     this._sweepDelayMs = this.sweepIntervalMs
     this._sweepCount = 0
     this._rejectedThisSweep.clear()
+    if (!afterLeave) this._manuallySkippedRooms.clear()
+    else if (afterLeave.lobbyId) this._manuallySkippedRooms.add(afterLeave.lobbyId)
+    this._selected = undefined
+    this._candidateCount = 0
+    this._eligibleCount = 0
+    this._lastJoinAttemptAt = Number.NEGATIVE_INFINITY
     this._lastForcedRefreshAt = Number.NEGATIVE_INFINITY
     this._hasPendingList = false
     this._pendingList = undefined
@@ -393,17 +413,34 @@ export class SearchController {
     this._lastRefreshAt = undefined
     this._abort = new AbortController()
     this._transition(STATES.connecting)
-    const signal = this._abort!.signal
+    return this._connect(this._abort.signal, afterLeave)
+  }
+
+  private async _connect(signal: AbortSignal, afterLeave?: SearchStartOptions['afterLeave']) {
+    if (this._stale(signal)) return
+    this._state = STATES.connecting
 
     // Already sitting in a room: verify it instead of joining another party. A room that already meets
     // the floor is the result; one below it is watched like any other, but is never vacated by the tool.
-    let existing
+    let existing: HextechLobby | undefined
     try {
-      existing = await this.provider.currentLobby({ signal })
-    } catch {
-      if (this._stale(signal)) return
+      const deadline = this.clock() + LEAVE_CONFIRM_TIMEOUT_MS
+      while (true) {
+        existing = await this.provider.currentLobby({ signal })
+        if (this._stale(signal)) return
+        if (!existing || existing.id !== afterLeave?.lobbyId) break
+        if (this.clock() >= deadline) {
+          this._running = false
+          this._lastError = i18next.t('hextech-room-main.leave-not-confirmed')
+          return this._transition(STATES.idle, { type: 'error', message: this._lastError })
+        }
+        await this._sleep(LEAVE_CONFIRM_INTERVAL_MS)
+        if (this._stale(signal)) return
+      }
+    } catch (error) {
+      return this._searchFailure(signal, error, () => this._connect(signal, afterLeave))
     }
-    if (this._stale(signal)) return
+    this._lastError = undefined
     if (existing) {
       const verdict = evaluateJoinedLobby(existing, this.policy)
       // `evaluateJoinedLobby` accepts a room below the floor on purpose - being inside a room while it
@@ -484,19 +521,26 @@ export class SearchController {
   }
 
   /** Reports whether the client confirmed leaving before another search can start. */
-  async leave() {
+  async leave({
+    forContinue = false,
+    isCurrent = () => true
+  }: { forContinue?: boolean; isCurrent?: () => boolean } = {}) {
     this.stop()
     this._emit({ type: 'leaving', message: i18next.t('hextech-room-main.leaving') })
     const startedAt = this.clock()
     try {
+      // The user might have switched rooms manually since the last search event.
+      const lobbyId = forContinue ? (await this.provider.currentLobby())?.id : undefined
+      if (!isCurrent()) return { ...this.status(), left: false as const }
       await this.provider.leaveLobby({})
+      this._lastError = undefined
       this._transition(STATES.idle, { type: 'left', elapsedMs: this.clock() - startedAt })
-      return { ...this.status(), left: true }
+      return { ...this.status(), left: true as const, lobbyId }
     } catch (caughtError) {
       const error = asHextechRoomError(caughtError)
       this._lastError = describe(error)
       this._emit({ type: 'error', message: this._lastError })
-      return { ...this.status(), left: false }
+      return { ...this.status(), left: false as const }
     }
   }
 
@@ -542,7 +586,12 @@ export class SearchController {
     this._refreshInFlight = true
     this._lastForcedRefreshAt = now
     try {
-      await this.provider.refreshLobbyList({ signal })
+      const refreshed = await this.provider.refreshLobbyList({ signal })
+      // Some clients update their browser cache without a list event. If we're parked
+      // on a timer, read the newly refreshed cache instead of waiting for the next poll.
+      if (refreshed && !this._stale(signal) && !this._cycleTask && !this._hasPendingList) {
+        this.acceptLobbyListPush()
+      }
     } catch {
       // A client build without this endpoint is not an error; the previously fetched list is reused.
     } finally {
@@ -613,8 +662,8 @@ export class SearchController {
         this._hasPendingList = false
       }
       const signature = listSignature(lobbies)
-      if (fromPush && signature === this._listSignature) {
-        return this._schedule(signal, Math.max(0, this._nextSearchAt - this.clock()))
+      if (fromPush && signature === this._listSignature && this.clock() < this._nextSearchAt) {
+        return this._schedule(signal, this._nextSearchAt - this.clock())
       }
       this._listSignature = signature
       // The client answered, so whatever failed before is over. Without this a single stalled request
@@ -624,8 +673,21 @@ export class SearchController {
       this._lastRefreshAt = this.clock()
       this._candidateCount = lobbies.length
 
-      const ranked = rankLobbies(lobbies, this.policy)
+      const matches = rankLobbies(lobbies, this.policy)
+      const ranked = matches.filter(({ lobby }) => !this._manuallySkippedRooms.has(lobby.id))
       this._eligibleCount = ranked.length
+      if (ranked.length === 0) {
+        this._selected = undefined
+        this._delayMs = this.intervalMs
+        this._emit({
+          type: 'no-match',
+          count: lobbies.length,
+          message: matches.length
+            ? i18next.t('hextech-room-main.waiting-for-other-rooms')
+            : undefined
+        })
+        return this._schedule(signal)
+      }
       const backingOff = this.clock() < this._retryAt
       if (!backingOff) this._attemptedSnapshots.clear()
       // Only a new or changed eligible candidate may bypass the retry delay. Churn in
@@ -639,13 +701,6 @@ export class SearchController {
         this._emit({ type: 'searching', message: i18next.t('hextech-room-main.refreshing') })
         return this._schedule(signal, Math.min(this.intervalMs, this._retryAt - this.clock()))
       }
-      if (ranked.length === 0) {
-        this._selected = undefined
-        this._delayMs = this.intervalMs
-        this._emit({ type: 'no-match', count: lobbies.length })
-        return this._schedule(signal)
-      }
-
       const retryable = available.filter(
         (candidate) => !this._rejectedThisSweep.has(String(candidate.lobby.id))
       )
@@ -668,10 +723,10 @@ export class SearchController {
           budgetSpent = true
           break
         }
-        if (attempts > 0) {
-          await this._sleep(this.attemptGapMs)
-          if (this._stale(signal)) return
-        }
+        // Pace request starts, not responses: a slow rejection already incurred the gap.
+        await this._sleep(this.attemptGapMs - (this.clock() - this._lastJoinAttemptAt))
+        if (this._stale(signal)) return
+        this._lastJoinAttemptAt = this.clock()
         attempts += 1
         this._attemptedSnapshots.set(String(candidate.lobby.id), listSignature([candidate.lobby]))
         this._selected = candidate.lobby
@@ -789,21 +844,28 @@ export class SearchController {
       this._delayMs = this.intervalMs
       if (budgetSpent) return this._schedule(signal)
       return this._exhaustSweep(signal, { attempted: attempts })
-    } catch (caughtError) {
-      const error = asHextechRoomError(caughtError)
-      if (this._stale(signal)) return
-      const message = describe(error)
-      this._lastError = message
-      if (error?.fatal) {
-        this._running = false
-        clearTimeout(this._timer)
-        this._timer = undefined
-        return this._transition(STATES.idle, { type: 'error', message, fatal: true })
-      }
-      this._emit({ type: 'error', message, retryInMs: this._delayMs })
-      this._delayMs = Math.min(this._delayMs * 2, this.maxIntervalMs)
-      return this._schedule(signal)
+    } catch (error) {
+      // A failed join or verification can still leave the player in a room. Reconcile
+      // membership before another cycle is allowed to submit a join.
+      const checkMembership = this._state === STATES.joining || this._state === STATES.verifying
+      this._searchFailure(signal, error, checkMembership ? () => this._connect(signal) : undefined)
     }
+  }
+
+  private _searchFailure(signal: AbortSignal, caughtError: unknown, retry?: () => void) {
+    if (this._stale(signal)) return
+    const error = asHextechRoomError(caughtError)
+    const message = describe(error)
+    this._lastError = message
+    if (error.fatal) {
+      this._running = false
+      clearTimeout(this._timer)
+      this._timer = undefined
+      return this._transition(STATES.idle, { type: 'error', message, fatal: true })
+    }
+    this._emit({ type: 'error', message, retryInMs: this._delayMs })
+    this._delayMs = Math.min(this._delayMs * 2, this.maxIntervalMs)
+    return this._schedule(signal, this._delayMs, retry)
   }
 
   /**
@@ -975,10 +1037,9 @@ export class SearchController {
       type,
       lobby: current,
       message,
-      selectedSummary: summarizeLobby(current),
-      retryInMs: this._delayMs
+      selectedSummary: summarizeLobby(current)
     })
-    return this._schedule(signal)
+    return this._schedule(signal, 0)
   }
 
   /**
@@ -1098,10 +1159,14 @@ export class SearchController {
     return { ok: true, modeVerified: result.modeVerified === true }
   }
 
-  private _schedule(signal: AbortSignal, delay = this._delayMs) {
+  private _schedule(
+    signal: AbortSignal,
+    delay = this._delayMs,
+    retry: () => void = () => this._cycle(signal)
+  ) {
     if (this._stale(signal)) return
     clearTimeout(this._timer)
     this._nextSearchAt = this.clock() + delay
-    this._timer = setTimeout(() => this._cycle(signal), delay)
+    this._timer = setTimeout(retry, delay)
   }
 }

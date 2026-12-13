@@ -201,6 +201,9 @@ hextech-room-main:
   adopted-below-floor: 'Already in a manually joined room. Population is {{players}}, below the minimum of {{floor}}; waiting for growth.'
   other-room: 'Already in another room ({{room}}). Leave it before searching.'
   leaving: Asking the client to leave the room…
+  leave-not-confirmed: The client still reports the room you just left. Try continuing again once it has left.
+  room-no-longer-listed: Room is no longer available; skipped
+  waiting-for-other-rooms: Waiting for a different matching room. Rooms you left with Continue are skipped.
   refreshing: Refreshing the list; failed candidates are retried with backoff
   joining: Trying to join
   verifying: Joined; checking the mode and invitation capacity

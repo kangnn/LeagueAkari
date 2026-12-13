@@ -166,20 +166,40 @@ function requestError(
   return error
 }
 
+const LOBBY_READ_TIMEOUT_MS = 2_500
+const BROWSER_REFRESH_TIMEOUT_MS = 6_000
+
 export class HextechLobbyApiProvider implements HextechLobbyProvider {
   constructor(private readonly _getClient: () => AxiosInstance) {}
 
   private async _request<T>(
     url: string,
     method: 'GET' | 'POST' | 'DELETE',
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeout?: number
   ): Promise<T | undefined> {
-    const response = await this._getClient().request<T>({
-      url,
-      method,
-      signal,
-      validateStatus: () => true
-    })
+    const response = await this._getClient()
+      .request<T>({
+        url,
+        method,
+        signal,
+        timeout,
+        // Reconcile membership before repeating any join or leave.
+        'axios-retry': { retries: 0 },
+        validateStatus: () => true
+      })
+      .catch((error: unknown) => {
+        if (
+          !signal?.aborted &&
+          error instanceof Error &&
+          'code' in error &&
+          (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT')
+        ) {
+          // Join URLs contain a room ID; the operation type is useful without logging it.
+          error.message = `LCU lobby ${method}: ${error.message}`
+        }
+        throw error
+      })
     if (response.status >= 200 && response.status < 300)
       return response.status === 204 ? undefined : response.data
     throw requestError(response.status, response.data as { errorCode?: string; message?: string })
@@ -190,7 +210,7 @@ export class HextechLobbyApiProvider implements HextechLobbyProvider {
       try {
         const data = await this._request<
           CustomLobbyPayload[] | { games?: CustomLobbyPayload[]; lobbies?: CustomLobbyPayload[] }
-        >(url, 'GET', signal)
+        >(url, 'GET', signal, LOBBY_READ_TIMEOUT_MS)
         const rows = Array.isArray(data) ? data : (data?.games ?? data?.lobbies ?? [])
         return rows
           .filter((row) => row.partyId !== undefined || row.id !== undefined)
@@ -210,7 +230,7 @@ export class HextechLobbyApiProvider implements HextechLobbyProvider {
       '/lol-lobby/v2/custom-games/refresh'
     ]) {
       try {
-        await this._request(url, 'POST', signal)
+        await this._request(url, 'POST', signal, BROWSER_REFRESH_TIMEOUT_MS)
         return true
       } catch (error) {
         if (signal?.aborted) throw error
@@ -231,17 +251,29 @@ export class HextechLobbyApiProvider implements HextechLobbyProvider {
       } catch (error) {
         const rejection = error as HextechRoomError
         if (rejection.status === 404) continue
-        rejection.skip = !rejection.fatal && Boolean(rejection.status && rejection.status < 500)
+        rejection.skip =
+          !rejection.fatal &&
+          Boolean(rejection.status && rejection.status < 500 && rejection.status !== 429)
         throw rejection
       }
     }
-    throw requestError(404)
+    // Both join routes can return 404 if a room closed after the list was read.
+    // That invalidates this candidate, not the rest of the search.
+    const expired = requestError(404)
+    expired.skip = true
+    expired.detailCode = 'ROOM_GONE'
+    throw expired
   }
 
   async currentLobby({ signal }: { signal?: AbortSignal } = {}) {
     for (const url of ['/lol-lobby/v2/lobby', '/lol-lobby/v1/lobby']) {
       try {
-        const data = await this._request<CustomLobbyPayload>(url, 'GET', signal)
+        const data = await this._request<CustomLobbyPayload>(
+          url,
+          'GET',
+          signal,
+          LOBBY_READ_TIMEOUT_MS
+        )
         return data ? normalizeJoinedLobby(data) : undefined
       } catch (error) {
         if ((error as HextechRoomError).status !== 404) throw error

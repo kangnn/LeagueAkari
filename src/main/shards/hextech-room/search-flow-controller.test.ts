@@ -30,7 +30,7 @@ describe('room search command lifecycle', () => {
   afterEach(() => controllers.splice(0).forEach((controller) => controller.dispose()))
 
   function setup() {
-    let finishLeave!: (value: { left: boolean }) => void
+    let finishLeave!: (value: { left: boolean; lobbyId?: string }) => void
     operations.leave.mockImplementation(
       () =>
         new Promise((resolve) => {
@@ -57,9 +57,17 @@ describe('room search command lifecycle', () => {
       league,
       state,
       unsubscribe,
-      finishLeave: () => finishLeave({ left: true })
+      finishLeave: () => finishLeave({ left: true, lobbyId: 'left-room' })
     }
   }
+
+  it('hands the explicitly left room ID to the next search', async () => {
+    const { controller, finishLeave } = setup()
+    const pending = controller.command('continue')
+    finishLeave()
+    await pending
+    expect(operations.start).toHaveBeenCalledWith({ afterLeave: { lobbyId: 'left-room' } })
+  })
 
   it('does not restart after stop while leaving is pending', async () => {
     const { controller, state, finishLeave } = setup()

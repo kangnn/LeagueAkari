@@ -5,6 +5,8 @@ import type {
   HextechRoomError,
   HextechRoomEvent
 } from '@shared/types/hextech-room'
+import axios from 'axios'
+import { observable } from 'mobx'
 import fs from 'node:fs'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import YAML from 'yaml'
@@ -16,6 +18,8 @@ import {
   normalizeJoinedLobby
 } from './lobby-provider'
 import { SearchController } from './search-controller'
+import { HextechRoomSearchFlowController } from './search-flow-controller'
+import { HextechRoomSettings, HextechRoomState } from './state'
 
 vi.mock('@main/i18n', async () => ({ i18next: (await import('i18next')).default }))
 
@@ -245,6 +249,234 @@ describe('custom room search behavior', () => {
     expect(controller.state).toBe('idle')
   })
 
+  async function continueSearch(controller: SearchController) {
+    const result = await controller.leave({ forContinue: true })
+    if (!result.left) throw new Error(result.lastError)
+    await controller.start({ afterLeave: { lobbyId: result.lobbyId } })
+  }
+
+  it('skips explicitly left room IDs across continues and reopens them on a new search', async () => {
+    const provider = new Provider()
+    provider.rows = [candidate('room', 9), candidate('next', 7)]
+    provider.currentPlayers = 8
+    const controller = search(provider, { intervalMs: 500 })
+    await controller.start()
+    await continueSearch(controller)
+    expect(provider.joins).toEqual(['room', 'next'])
+    await continueSearch(controller)
+    expect(controller.status()).toMatchObject({ state: 'searching', eligibleCount: 0 })
+
+    // A new population, a repeated GET, and a new push do not undo the explicit skip.
+    provider.rows = [candidate('room', 8), candidate('next', 9)]
+    controller.acceptLobbyListPush(provider.rows)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(provider.joins).toEqual(['room', 'next'])
+    provider.rows.push(candidate('fresh', 4))
+    controller.acceptLobbyListPush(provider.rows)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(provider.joins).toEqual(['room', 'next', 'fresh'])
+
+    await controller.leave()
+    await controller.start()
+    expect(provider.joins.at(-1)).toBe('next')
+  })
+
+  it('continues through the real command, API adapter, and pushed room list', async () => {
+    const originalRoom = {
+      partyId: 'room',
+      gameConfig: { mapId: 12, gameMode: 'KIWI' },
+      members: Array(8).fill({})
+    }
+    const browserRoom = (partyId: string) => ({
+      partyId,
+      lobbyName: '10钢',
+      mapId: 12,
+      maxPlayerSlots: 10,
+      filledPlayerSlots: 8,
+      hasPassword: false
+    })
+    let current: typeof originalRoom | undefined = originalRoom
+    const calls: string[] = []
+    const handlers = new Map<string, (event: unknown) => void>()
+    const adapter = vi.fn(async (config) => {
+      const path = config.url
+      const method = config.method
+      calls.push(`${method} ${path}`)
+      const respond = (status: number, data?: unknown) => ({
+        status,
+        data,
+        config,
+        headers: {},
+        statusText: ''
+      })
+      if (method === 'get' && /\/v[12]\/lobby$/.test(path))
+        return current ? respond(200, current) : respond(404)
+      if (method === 'delete' && path === '/lol-lobby/v2/lobby') {
+        current = undefined
+        return respond(204)
+      }
+      if (method === 'post' && path === '/lol-lobby/v1/custom-games/refresh') return respond(204)
+      if (method === 'get' && path === '/lol-lobby/v1/custom-games')
+        return respond(200, [browserRoom('room')])
+      if (method === 'post' && path === '/lol-lobby/v2/party/next/join') {
+        current = { ...originalRoom, partyId: 'next' }
+        return respond(204)
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`)
+    })
+    type Dependencies = ConstructorParameters<typeof HextechRoomSearchFlowController>
+    const league = {
+      state: observable({ connectionState: 'connected' }),
+      http: axios.create({ adapter }),
+      data: { gameflow: observable({ phase: 'Lobby' }) },
+      events: {
+        on(uri: string, handler: (event: unknown) => void) {
+          handlers.set(uri, handler)
+          return () => handlers.delete(uri)
+        }
+      }
+    }
+    const state = new HextechRoomState()
+    const flow = new HextechRoomSearchFlowController(
+      league as unknown as Dependencies[0],
+      new HextechRoomSettings(),
+      state,
+      { warn: vi.fn() } as unknown as Dependencies[3]
+    )
+    flow.watch()
+    try {
+      await flow.command('continue')
+      expect(state.status).toMatchObject({ state: 'searching', eligibleCount: 0 })
+      const uri = '/lol-lobby/v1/custom-games'
+      handlers.get(uri)?.({
+        uri,
+        eventType: 'Update',
+        data: [browserRoom('room'), browserRoom('next')]
+      })
+      await vi.advanceTimersByTimeAsync(200)
+      expect(state.status?.state).toBe('joined')
+      expect(calls.filter((call) => call.endsWith('/join'))).toEqual([
+        'post /lol-lobby/v2/party/next/join'
+      ])
+      expect(calls.filter((call) => call === 'get /lol-lobby/v1/custom-games')).toHaveLength(1)
+    } finally {
+      flow.dispose()
+    }
+  })
+
+  it('waits for delayed leave confirmation, then immediately searches for a different room', async () => {
+    const provider = new Provider()
+    // The room was entered manually and was never observed by this search instance.
+    provider.room = joined('room', 8)
+    provider.rows = [candidate('room', 9), candidate('next', 7)]
+    provider.leaveLobby = async () => {
+      setTimeout(() => {
+        provider.room = undefined
+      }, 350)
+    }
+    const controller = search(provider)
+    const resumed = continueSearch(controller)
+    await vi.advanceTimersByTimeAsync(499)
+    expect(provider.joins).toEqual([])
+    expect(provider.listReads).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    await resumed
+    expect(provider.joins).toEqual(['next'])
+  })
+
+  it('does not search while the client continues to report the room after leave', async () => {
+    const provider = new Provider()
+    provider.room = joined()
+    provider.leaveLobby = async () => {}
+    const controller = search(provider)
+    const resumed = continueSearch(controller)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await resumed
+    expect(provider.joins).toEqual([])
+    expect(provider.listReads).toBe(0)
+    expect(controller.status()).toMatchObject({ running: false, lastError: expect.any(String) })
+  })
+
+  it('cannot begin a delayed leave after the Continue command is invalidated', async () => {
+    const provider = new Provider()
+    const controller = search(provider)
+    let resolve!: (room: HextechLobby) => void
+    provider.currentLobby = () =>
+      new Promise((done) => {
+        resolve = done
+      })
+    let active = true
+    const pending = controller.leave({ forContinue: true, isCurrent: () => active })
+    active = false
+    resolve(joined())
+    expect(await pending).toMatchObject({ left: false })
+    expect(provider.left).toBe(0)
+  })
+
+  it('rechecks membership rather than joining again after a timed-out join', async () => {
+    const provider = new Provider()
+    const join = provider.joinLobby.bind(provider)
+    provider.joinLobby = async (id) => {
+      await join(id)
+      throw new Error('join response timed out')
+    }
+    provider.currentPlayers = 8
+    const controller = search(provider, { intervalMs: 500 })
+    await controller.start()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(provider.joins).toEqual(['room'])
+    expect(controller.state).toBe('joined')
+  })
+
+  it('wakes as soon as a refreshed list becomes available even without a socket push', async () => {
+    const provider = new Provider()
+    provider.rows = []
+    let completeRefresh!: (updated: boolean) => void
+    const browser = Object.assign(provider, {
+      refreshLobbyList: () =>
+        new Promise<boolean>((done) => {
+          completeRefresh = done
+        })
+    })
+    const controller = search(browser, { intervalMs: 2_000 })
+    await controller.start()
+    expect(provider.listReads).toBe(1)
+    provider.rows = [candidate('fresh')]
+    completeRefresh(true)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(provider.joins).toEqual(['fresh'])
+    expect(provider.listReads).toBe(2)
+  })
+
+  it.each([0, 350])(
+    'tries the next candidate without adding a fixed delay to a %i ms rejection',
+    async (rejectionDuration) => {
+      const provider = new Provider()
+      const baseJoin = provider.joinLobby.bind(provider)
+      const timed: { id: string; at: number }[] = []
+      const startedAt = Date.now()
+      provider.rows = [candidate('gone', 9), candidate('open', 7)]
+      provider.joinLobby = async (id) => {
+        timed.push({ id, at: Date.now() - startedAt })
+        if (id === 'gone') {
+          if (rejectionDuration)
+            await new Promise((resolve) => setTimeout(resolve, rejectionDuration))
+          throw Object.assign(new Error('room closed'), { skip: true })
+        }
+        await baseJoin(id)
+      }
+      const controller = search(provider, { attemptGapMs: undefined })
+      const started = controller.start()
+      await vi.advanceTimersByTimeAsync(Math.max(200, rejectionDuration))
+      await started
+      expect(timed).toEqual([
+        { id: 'gone', at: 0 },
+        { id: 'open', at: Math.max(200, rejectionDuration) }
+      ])
+      expect(controller.state).toBe('joined')
+    }
+  )
+
   it('reports a failed leave so continue cannot silently re-adopt the room', async () => {
     const provider = new Provider()
     const events: HextechRoomEvent[] = []
@@ -305,6 +537,25 @@ describe('LCU lobby adaptation', () => {
     ).toBe(true)
   })
 
+  it('keeps a stale 404 room from aborting the search but backs off on rate limits', async () => {
+    const request = vi.fn()
+    const provider = new HextechLobbyApiProvider(
+      () =>
+        ({ request }) as unknown as ReturnType<
+          ConstructorParameters<typeof HextechLobbyApiProvider>[0]
+        >
+    )
+    request.mockResolvedValue({ status: 404, data: {} })
+    await expect(provider.joinLobby('gone')).rejects.toMatchObject({ status: 404, skip: true })
+    expect(request).toHaveBeenCalledTimes(2)
+    request.mockResolvedValue({ status: 429, data: {} })
+    await expect(provider.joinLobby('rate-limited')).rejects.toMatchObject({
+      status: 429,
+      skip: false
+    })
+    expect(request).toHaveBeenCalledTimes(3)
+  })
+
   it('uses the authenticated client, falls back only on missing endpoints, and forwards cancellation', async () => {
     const request = vi
       .fn()
@@ -320,7 +571,11 @@ describe('LCU lobby adaptation', () => {
     expect(await provider.listLobbies({ signal: abort.signal })).toHaveLength(1)
     expect(request).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ url: '/lol-lobby/v1/custom-games', signal: abort.signal })
+      expect.objectContaining({
+        url: '/lol-lobby/v1/custom-games',
+        signal: abort.signal,
+        timeout: 2500
+      })
     )
     expect(request).toHaveBeenNthCalledWith(
       2,
