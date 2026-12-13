@@ -281,6 +281,27 @@ describe('custom room search behavior', () => {
     expect(provider.joins.at(-1)).toBe('next')
   })
 
+  it('remembers the joined room when the pre-leave membership read is temporarily empty', async () => {
+    const provider = new Provider()
+    provider.rows = [candidate('old', 9), candidate('next', 7)]
+    const controller = search(provider)
+    await controller.start()
+    vi.spyOn(provider, 'currentLobby').mockResolvedValueOnce(undefined)
+    await continueSearch(controller)
+    expect(provider.joins).toEqual(['old', 'next'])
+  })
+
+  it('retries a failed list read at the advertised interval', async () => {
+    const provider = new Provider()
+    vi.spyOn(provider, 'listLobbies').mockRejectedValueOnce(new Error('timed out'))
+    const controller = search(provider, { intervalMs: 500 })
+    await controller.start()
+    await vi.advanceTimersByTimeAsync(499)
+    expect(provider.joins).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(provider.joins).toEqual(['room'])
+  })
+
   it('continues through the real command, API adapter, and pushed room list', async () => {
     const originalRoom = {
       partyId: 'room',

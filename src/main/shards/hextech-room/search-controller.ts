@@ -525,12 +525,15 @@ export class SearchController {
     forContinue = false,
     isCurrent = () => true
   }: { forContinue?: boolean; isCurrent?: () => boolean } = {}) {
+    const joinedId = this._state === STATES.joined ? this._selected?.id : undefined
     this.stop()
     this._emit({ type: 'leaving', message: i18next.t('hextech-room-main.leaving') })
     const startedAt = this.clock()
     try {
       // The user might have switched rooms manually since the last search event.
-      const lobbyId = forContinue ? (await this.provider.currentLobby())?.id : undefined
+      const lobbyId = forContinue
+        ? ((await this.provider.currentLobby())?.id ?? joinedId)
+        : undefined
       if (!isCurrent()) return { ...this.status(), left: false as const }
       await this.provider.leaveLobby({})
       this._lastError = undefined
@@ -863,9 +866,10 @@ export class SearchController {
       this._timer = undefined
       return this._transition(STATES.idle, { type: 'error', message, fatal: true })
     }
-    this._emit({ type: 'error', message, retryInMs: this._delayMs })
-    this._delayMs = Math.min(this._delayMs * 2, this.maxIntervalMs)
-    return this._schedule(signal, this._delayMs, retry)
+    const retryInMs = this._delayMs
+    this._emit({ type: 'error', message, retryInMs })
+    this._delayMs = Math.min(retryInMs * 2, this.maxIntervalMs)
+    return this._schedule(signal, retryInMs, retry)
   }
 
   /**
